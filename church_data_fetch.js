@@ -11,7 +11,9 @@ const SESSION_MAX_AGE_MS = 12 * 60 * 60 * 1000;
 const LOOKUP_CONCURRENCY = 6;
 
 var puppeteerConfig = {
-    headless: false,
+    // Local Windows uses a visible Chrome window for the interactive LCR login.
+    // Linux servers have no X display, so they must run Chromium headlessly.
+    headless: process.platform !== 'win32',
     protocolTimeout: 3600000,
     args: [
         '--no-sandbox',
