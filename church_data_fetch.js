@@ -11,7 +11,7 @@ const SESSION_MAX_AGE_MS = 12 * 60 * 60 * 1000;
 const LOOKUP_CONCURRENCY = 6;
 
 var puppeteerConfig = {
-    headless: true,
+    headless: false,
     protocolTimeout: 3600000,
     args: [
         '--no-sandbox',
@@ -106,22 +106,46 @@ async function applyCookies(page, cookies) {
     await page.setCookie(...cookies);
 }
 
-async function waitUntilMemberLookupReady(page) {
-    await page.waitForFunction(async (memberLookupBase) => {
+async function waitUntilMemberLookupReady(page, logProgress = () => {}) {
+    try {
+        await page.waitForFunction(async (memberLookupBase) => {
         try {
             const response = await fetch(`${memberLookupBase}a`, { credentials: 'include' });
-            if (!response.ok) return false;
+            const contentType = response.headers.get('content-type') || '';
+            if (!response.ok) {
+                window.__memberLookupProbe = { status: response.status, contentType };
+                return false;
+            }
             const data = await response.json();
-            return Array.isArray(data?.memberResults);
-        } catch {
+            const hasResults = Array.isArray(data) || [
+                'memberResults', 'results', 'members', 'data', 'individuals', 'items', 'content',
+            ].some((key) => Array.isArray(data?.[key]));
+            window.__memberLookupProbe = {
+                status: response.status,
+                contentType,
+                hasExpectedResults: hasResults,
+            };
+            return hasResults;
+        } catch (error) {
+            window.__memberLookupProbe = {
+                origin: window.location.origin,
+                error: error?.name || 'FetchError',
+            };
             return false;
         }
-    }, { timeout: LOOKUP_READY_TIMEOUT, polling: 500 }, MEMBER_LOOKUP_BASE);
+        }, { timeout: LOOKUP_READY_TIMEOUT, polling: 500 }, MEMBER_LOOKUP_BASE);
+    } catch (error) {
+        const probe = await page.evaluate(() => window.__memberLookupProbe || {
+            origin: window.location.origin,
+        }).catch(() => ({ pageUnavailable: true }));
+        logProgress(`Verificação da API de membros expirou; diagnóstico seguro: ${JSON.stringify(probe)}.`);
+        throw error;
+    }
 }
 
-async function sessionCanFetchMembers(page) {
+async function sessionCanFetchMembers(page, logProgress = () => {}) {
     try {
-        await waitUntilMemberLookupReady(page);
+        await waitUntilMemberLookupReady(page, logProgress);
         return true;
     } catch {
         return false;
@@ -140,23 +164,49 @@ async function fillInput(page, selector, value) {
     await page.keyboard.type(value, { delay: 0 });
 }
 
-async function performLogin(page, user, pass) {
+async function performLogin(page, user, pass, logProgress) {
+    logProgress('Abrindo o portal LCR para iniciar o login.');
     await page.goto(LCR_ORIGIN, { waitUntil: 'domcontentloaded', timeout: DEFAULT_TIMEOUT });
 
+    logProgress('Aguardando o campo de usuário do portal.');
     await fillInput(page, 'input[name="username"]', user);
 
     await page.waitForSelector('button[id="button-primary"]', { timeout: DEFAULT_TIMEOUT });
     await page.click('button[id="button-primary"]');
 
+    logProgress('Usuário enviado; aguardando o campo de senha.');
     await fillInput(page, 'input[type="password"]', pass);
 
     await page.waitForSelector('button[id="button-primary"]', { timeout: DEFAULT_TIMEOUT });
     await page.click('button[id="button-primary"]');
+    logProgress('Senha enviada; aguardando o portal concluir o login. Se o Chrome pedir uma verificação adicional, conclua-a nessa janela.');
 
-    await page.waitForSelector('input[type=search]', { timeout: DEFAULT_TIMEOUT });
+    try {
+        await page.waitForFunction(
+            () => window.location.hostname === 'lcr.churchofjesuschrist.org',
+            { timeout: DEFAULT_TIMEOUT, polling: 500 }
+        );
+    } catch {
+        const authState = await page.evaluate(() => ({
+            host: window.location.hostname,
+            title: document.title,
+            passwordPromptVisible: Boolean(document.querySelector('input[type="password"]')),
+        })).catch(() => ({ pageUnavailable: true }));
+        logProgress(`O fluxo ainda não retornou ao LCR; estado da página: ${JSON.stringify(authState)}.`);
+        throw new Error('O portal não concluiu o login dentro do tempo esperado. Verifique a janela do Chrome para senha incorreta ou uma etapa adicional de autenticação e tente novamente.');
+    }
 
+    logProgress('Retorno ao LCR confirmado; abrindo o aplicativo MLT.');
+
+    // The LCR landing page no longer reliably exposes this search input.
+    // Confirm the authenticated session in the MLT app/API instead.
     await openMltContext(page);
-    await waitUntilMemberLookupReady(page);
+    logProgress('Aplicativo MLT aberto; verificando sessão autenticada.');
+    if (new URL(page.url()).hostname === 'id.churchofjesuschrist.org') {
+        throw new Error('O portal redirecionou para a autenticação ao abrir o MLT. O login pode não ter sido concluído ou pode exigir uma etapa adicional de verificação.');
+    }
+    await waitUntilMemberLookupReady(page, logProgress);
+    logProgress('Sessão autenticada e consulta de membros disponível.');
 }
 
 function parseMemberListRscPayload(rscText) {
@@ -270,13 +320,16 @@ function mergeMemberListEnrichment(members, enrichmentById) {
     return members;
 }
 
-async function fetchMemberListEnrichment(page) {
+async function fetchMemberListEnrichment(page, logProgress = () => {}) {
+    logProgress('Abrindo a lista de membros para complementar os dados.');
     const payloadPromise = waitForMemberListRscPayload(page);
     await page.goto(MEMBER_LIST_URL, { waitUntil: 'domcontentloaded', timeout: DEFAULT_TIMEOUT });
 
+    logProgress('Aguardando dados complementares da lista de membros.');
     const rscText = await payloadPromise;
     let enrichment = rscText ? parseMemberListRscPayload(rscText) : new Map();
     if (enrichment.size === 0) {
+        logProgress('Resposta estruturada indisponível; tentando ler os dados da tabela da página.');
         try {
             await page.waitForFunction(
                 () => document.body?.innerText?.includes('Birth Date'),
@@ -284,14 +337,21 @@ async function fetchMemberListEnrichment(page) {
             );
             enrichment = new Map(Object.entries(await scrapeMemberListDomEnrichment(page)));
         } catch {
-            console.warn('Member list DOM enrichment unavailable (timeout or layout change)');
+            logProgress('Complemento pela tabela indisponível (tempo esgotado ou layout alterado).');
         }
     }
+    logProgress(`Complemento concluído: ${enrichment.size} registro(s).`);
     return enrichment;
 }
 
-async function fetchAllMembers(page) {
-    return page.evaluate(async (memberLookupBase, concurrency) => {
+async function fetchAllMembers(page, logProgress = () => {}) {
+    const progressFunctionName = `__memberLookupProgress_${Date.now()}`;
+    await page.exposeFunction(progressFunctionName, (completed, total) => {
+        logProgress(`Consultas de membros: ${completed}/${total} concluídas.`);
+    });
+
+    try {
+        return await page.evaluate(async (memberLookupBase, concurrency, progressName) => {
         function asEmpty(value) {
             if (value === null || value === undefined) return '';
             return value;
@@ -393,6 +453,7 @@ async function fetchAllMembers(page) {
         const terms = Array.from({ length: 26 }, (_, i) => String.fromCharCode(97 + i));
         const byId = new Map();
         let termIndex = 0;
+        let completedTerms = 0;
 
         async function worker() {
             while (termIndex < terms.length) {
@@ -403,6 +464,8 @@ async function fetchAllMembers(page) {
                     if (!mapped.id) continue;
                     if (!byId.has(mapped.id)) byId.set(mapped.id, mapped);
                 }
+                completedTerms += 1;
+                await window[progressName](completedTerms, terms.length);
             }
         }
 
@@ -410,48 +473,81 @@ async function fetchAllMembers(page) {
         await Promise.all(Array.from({ length: workers }, () => worker()));
 
         return Array.from(byId.values());
-    }, MEMBER_LOOKUP_BASE, LOOKUP_CONCURRENCY);
+        }, MEMBER_LOOKUP_BASE, LOOKUP_CONCURRENCY, progressFunctionName);
+    } finally {
+        await page.removeExposedFunction(progressFunctionName).catch(() => {});
+    }
 }
 
 async function getMembersData(user, pass) {
-    const browser = await puppeteer.launch({ ...puppeteerConfig });
-    const page = await browser.newPage();
-    page.setDefaultTimeout(DEFAULT_TIMEOUT);
-    page.setDefaultNavigationTimeout(DEFAULT_TIMEOUT);
+    const runId = crypto.randomBytes(3).toString('hex');
+    const startedAt = Date.now();
+    const logProgress = (message) => {
+        const elapsed = ((Date.now() - startedAt) / 1000).toFixed(1);
+        console.log(`[getMembersData:${runId} +${elapsed}s] ${message}`);
+    };
+    let browser;
+    let page;
+    logProgress('Iniciando carregamento dos dados de membros.');
 
     try {
+        logProgress('Iniciando navegador Puppeteer.');
+        browser = await puppeteer.launch({ ...puppeteerConfig });
+        page = await browser.newPage();
+        page.setDefaultTimeout(DEFAULT_TIMEOUT);
+        page.setDefaultNavigationTimeout(DEFAULT_TIMEOUT);
+        logProgress('Navegador pronto.');
+
         const storedCookies = loadStoredSession(user);
         let loggedIn = false;
 
         if (storedCookies) {
+            logProgress(`Sessão local encontrada (${storedCookies.length} cookies); tentando reutilizá-la.`);
             await applyCookies(page, storedCookies);
+            logProgress('Cookies locais aplicados; abrindo o aplicativo MLT.');
             await openMltContext(page);
-            loggedIn = await sessionCanFetchMembers(page);
+            logProgress('Sessão reutilizada; verificando acesso à consulta de membros.');
+            loggedIn = await sessionCanFetchMembers(page, logProgress);
             if (!loggedIn) {
+                logProgress('Sessão salva expirou ou não foi aceita; limpando cookies locais.');
                 clearStoredSession(user);
                 await clearBrowserCookies(page);
             }
+        } else {
+            logProgress('Nenhuma sessão local válida encontrada.');
         }
 
         if (!loggedIn) {
-            await performLogin(page, user, pass);
+            await performLogin(page, user, pass, logProgress);
+        } else {
+            logProgress('Sessão existente validada; login interativo dispensado.');
         }
 
+        logProgress('Preparando navegador para coleta.');
         await enableLeanPage(page);
-        let members = await fetchAllMembers(page);
+        logProgress('Iniciando busca de membros (26 consultas em paralelo limitado).');
+        let members = await fetchAllMembers(page, logProgress);
+        logProgress(`Busca principal concluída: ${members.length} membro(s) encontrados.`);
         try {
-            const enrichmentById = await fetchMemberListEnrichment(page);
+            const enrichmentById = await fetchMemberListEnrichment(page, logProgress);
             members = mergeMemberListEnrichment(members, enrichmentById);
         } catch (err) {
-            console.warn('Member list enrichment skipped:', err.message);
+            logProgress(`Complemento da lista não concluído; seguindo com os dados principais (${err.message}).`);
         }
         const cookies = await page.cookies();
+        logProgress(`Salvando sessão local (${cookies.length} cookies).`);
         await persistSession(user, cookies);
 
+        logProgress(`Processo concluído: ${members.length} membro(s).`);
         return members;
+    } catch (error) {
+        logProgress(`Processo falhou: ${error.name || 'Error'} — ${error.message || 'sem detalhes'}.`);
+        throw error;
     } finally {
-        await page.close().catch(() => {});
-        await browser.close().catch(() => {});
+        logProgress('Fechando navegador e liberando recursos.');
+        await page?.close().catch(() => {});
+        await browser?.close().catch(() => {});
+        logProgress('Finalizado.');
     }
 }
 

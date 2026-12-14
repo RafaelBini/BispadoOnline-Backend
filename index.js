@@ -121,7 +121,9 @@ app.post('/load-members-data', auth, async (req, res) => {
 
     // TRY TO FETCH DATA
     try {
+        console.log('[load-members-data] Iniciando coleta no portal da Igreja.');
         var members = await getMembersData(user, pass)
+        console.log(`[load-members-data] Coleta concluída: ${members.length} membro(s). Preparando gravação no banco.`);
         members = members.map(m => {
             const birth = m.birth && String(m.birth).trim() !== '' ? m.birth : null;
             return {
@@ -134,6 +136,7 @@ app.post('/load-members-data', auth, async (req, res) => {
             }
         })
         await db.bulkUpsertMembers(members, req.userId)
+        console.log(`[load-members-data] Gravação concluída: ${members.length} membro(s) processados.`);
 
         return res.status(200).json({ msg: 'Members data loaded', count: members.length });
     }
